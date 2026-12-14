@@ -270,20 +270,23 @@ class Parser:
                 support_chinese = True
                 try:
                     if "WenQuanYi" not in pdfmetrics.getRegisteredFontNames():
-                        if not Path(
-                            "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc"
-                        ).exists():
+                        # Debian ships wqy-microhei under truetype/wqy/;
+                        # CentOS/RHEL layouts sometimes flatten it. Try both.
+                        wqy_candidates = [
+                            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+                            "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc",
+                        ]
+                        wqy_path = next(
+                            (p for p in wqy_candidates if Path(p).exists()), None
+                        )
+                        if wqy_path is None:
                             support_chinese = False
                             cls.logger.warning(
-                                "WenQuanYi font not found at /usr/share/fonts/wqy-microhei/wqy-microhei.ttc. Chinese characters may not render correctly."
+                                "WenQuanYi font not found in %s. Chinese characters may not render correctly.",
+                                wqy_candidates,
                             )
                         else:
-                            pdfmetrics.registerFont(
-                                TTFont(
-                                    "WenQuanYi",
-                                    "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc",
-                                )
-                            )
+                            pdfmetrics.registerFont(TTFont("WenQuanYi", wqy_path))
                 except Exception as e:
                     support_chinese = False
                     cls.logger.warning(
