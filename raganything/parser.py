@@ -24,6 +24,7 @@ from typing import (
     Dict,
     List,
     Optional,
+    Set,
     Union,
     Tuple,
     Any,
@@ -464,6 +465,8 @@ class Parser:
                 ("big5", ("cp950", "big5hkscs")),
             ):
                 for encoding in encodings:
+                    if encoding == "big5hkscs" and cls._has_hkscs_symbol_pair(raw):
+                        continue
                     try:
                         candidates[family] = raw.decode(encoding)
                     except UnicodeDecodeError:
@@ -480,6 +483,27 @@ class Parser:
             return raw.decode("latin-1")
 
         return decoded().replace("\r\n", "\n").replace("\r", "\n")
+
+    @staticmethod
+    def _has_hkscs_symbol_pair(raw: bytes) -> bool:
+        """
+        Whether a byte pair falls in 0xC6A1-0xC8FE.
+
+        cp950 has nothing there. Big5-HKSCS has kana, Cyrillic and symbols,
+        which Hong Kong text hardly uses, and GBK has everyday characters
+        (日, 人, 三). Bytes there say the file is GBK, so Big5-HKSCS is not
+        offered as a reading of it.
+        """
+        i = 0
+        while i < len(raw) - 1:
+            lead, trail = raw[i], raw[i + 1]
+            if lead < 0x81:
+                i += 1
+                continue
+            if trail >= 0xA1 and 0xC6 <= lead <= 0xC8:
+                return True
+            i += 2
+        return False
 
     @staticmethod
     def _guess_legacy_chinese_encoding(raw: bytes) -> str:
@@ -634,10 +658,10 @@ class Parser:
         """
         limit = max_chars or cls.TEXT_BLOCK_MAX_CHARS
         lines = text_content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        fenced = cls._fenced_code_lines(lines) if is_markdown else set()
 
         blocks: List[Dict[str, Any]] = []
         paragraph: List[str] = []
-        fence: Optional[str] = None
 
         def flush() -> None:
             if paragraph:
@@ -647,24 +671,12 @@ class Parser:
                         blocks.append({"type": "text", "text": piece, "page_idx": 0})
                 paragraph.clear()
 
-        for line in lines:
+        for index, line in enumerate(lines):
             stripped = line.strip()
             if not stripped:
                 flush()
                 continue
-            if is_markdown:
-                marker = stripped[:3]
-                if (
-                    fence is None
-                    and marker in ("```", "~~~")
-                    and marker not in stripped[3:]
-                ):
-                    fence = marker
-                elif fence is not None:
-                    if stripped.startswith(fence):
-                        fence = None
-                    paragraph.append(line.rstrip())
-                    continue
+            if is_markdown and index not in fenced:
                 heading = re.match(r"^(#{1,6})\s+(.+)$", stripped)
                 if heading and len(heading.group(2).strip()) <= limit:
                     flush()
@@ -681,6 +693,29 @@ class Parser:
         flush()
 
         return blocks
+
+    @staticmethod
+    def _fenced_code_lines(lines: List[str]) -> Set[int]:
+        """
+        Indexes of the lines inside fenced code blocks, fence lines included.
+
+        A fence that is never closed counts for nothing, so one stray ``` does
+        not hide every heading after it. A line that opens and closes on
+        itself (```code```) is inline code, not a fence.
+        """
+        inside: Set[int] = set()
+        fence: Optional[str] = None
+        opened_at = 0
+        for index, line in enumerate(lines):
+            stripped = line.strip()
+            if fence is None:
+                marker = stripped[:3]
+                if marker in ("```", "~~~") and marker not in stripped[3:]:
+                    fence, opened_at = marker, index
+            elif stripped.startswith(fence):
+                inside.update(range(opened_at, index + 1))
+                fence = None
+        return inside
 
     def parse_text_direct(
         self,
@@ -1655,17 +1690,21 @@ class MineruParser(Parser):
         if not raw.strip():
             return ""
 
-        # Only the separator is guessed. Quoting stays what Excel writes (a
-        # quote inside a cell is doubled): guessed from the first rows, it is
-        # wrong for a file whose first doubled quote comes later.
+        # The format is guessed from the first rows, except for one thing: a
+        # quote inside a cell is always read as Excel writes it, doubled.
+        # Guessed, that is wrong for a file whose first doubled quote comes
+        # after those rows.
         try:
-            delimiter = _csv.Sniffer().sniff(raw[:4096], delimiters=",;\t|").delimiter
+            dialect: Any = _csv.Sniffer().sniff(raw[:4096], delimiters=",;\t|")
         except _csv.Error:
-            delimiter = ","
+            dialect = _csv.excel
 
         def read(**fmt: Any) -> List[List[str]]:
-            reader = _csv.reader(io.StringIO(raw), delimiter=delimiter, **fmt)
-            return [row for row in reader if row]
+            reader = _csv.reader(
+                io.StringIO(raw), dialect, **{"doublequote": True, **fmt}
+            )
+            # A row of nothing but blank cells says nothing.
+            return [row for row in reader if any(cell.strip() for cell in row)]
 
         try:
             rows = read()

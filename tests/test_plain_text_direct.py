@@ -81,6 +81,29 @@ class TestTextToContentBlocks:
             ("下一步", 2),
         ]
 
+    def test_a_fence_that_is_never_closed_does_not_hide_later_headings(self):
+        text = "# A\n\n```\ncode\n\n# B\n\n## C\n"
+
+        blocks = Parser._text_to_content_blocks(text, is_markdown=True)
+
+        assert [(b["text"], b.get("text_level")) for b in blocks] == [
+            ("A", 1),
+            ("```\ncode", None),
+            ("B", 1),
+            ("C", 2),
+        ]
+
+    def test_inline_code_at_the_start_of_a_line_opens_no_fence(self):
+        text = "```pip install x``` 一行指令\n\n# 下一節\n\n```\n# 註解\n```\n"
+
+        blocks = Parser._text_to_content_blocks(text, is_markdown=True)
+
+        assert [(b["text"], b.get("text_level")) for b in blocks] == [
+            ("```pip install x``` 一行指令", None),
+            ("下一節", 1),
+            ("```\n# 註解\n```", None),
+        ]
+
     def test_blank_text_yields_no_blocks(self):
         assert Parser._text_to_content_blocks("\n\n  \n\t\n", is_markdown=True) == []
         assert Parser._text_to_content_blocks("", is_markdown=False) == []
@@ -255,6 +278,8 @@ class TestReadTextWithFallback:
         [
             "深水埗",
             "滙豐銀行",
+            "鰂魚涌分店",
+            "荃灣綫",
             "我哋嘅產品好好用，喺深水埗同銅鑼灣都有得賣。",
             "分店,地址\n深水埗店,九龍深水埗福華街\n",
         ],
@@ -262,6 +287,21 @@ class TestReadTextWithFallback:
     def test_big5_with_hong_kong_characters(self, tmp_path, text):
         # 埗, 滙, 哋, 嘅, 喺 are in Big5-HKSCS and not in cp950.
         raw = text.encode("big5hkscs")
+        with pytest.raises(UnicodeDecodeError):
+            raw.decode("cp950")
+
+        assert self._read(tmp_path, raw) == text
+
+    @pytest.mark.parametrize(
+        "text",
+        ["日语：こんにちは", "α、β、γ 三种", "日本语：はい、そうです。", "面积：120㎡，人数：三人"],
+    )
+    def test_gbk_with_kana_or_symbols_is_not_read_as_hong_kong_big5(
+        self, tmp_path, text
+    ):
+        # cp950 refuses these bytes; Big5-HKSCS would take them, because it
+        # has kana and symbols where GBK has everyday characters (日, 三, 人).
+        raw = text.encode("gbk")
         with pytest.raises(UnicodeDecodeError):
             raw.decode("cp950")
 

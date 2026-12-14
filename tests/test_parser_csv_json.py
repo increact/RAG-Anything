@@ -115,6 +115,29 @@ def test_csv_to_markdown_reads_a_doubled_quote_far_into_the_file(tmp_path):
     assert len(lines) == 2 + 302
 
 
+def test_csv_to_markdown_reads_a_quoted_cell_after_comma_and_space(tmp_path):
+    csv_path = tmp_path / "spaced.csv"
+    csv_path.write_text(
+        'name, note\nTea, "hot, fresh"\nCake, "sweet, soft"\n', encoding="utf-8"
+    )
+
+    md = MineruParser._csv_to_markdown(csv_path)
+
+    assert md == (
+        "| name | note |\n"
+        "| --- | --- |\n"
+        "| Tea | hot, fresh |\n"
+        "| Cake | sweet, soft |\n"
+    )
+
+
+def test_csv_to_markdown_of_blank_cells_only_is_empty(tmp_path):
+    csv_path = tmp_path / "blank.csv"
+    csv_path.write_text("   \n  \n,,\n", encoding="utf-8")
+
+    assert MineruParser._csv_to_markdown(csv_path) == ""
+
+
 def test_csv_to_markdown_keeps_every_row_after_an_unclosed_quote(tmp_path):
     # The quote swallows the rest of the file into one cell, which is over
     # the csv module's field limit in a file this size.
@@ -464,6 +487,17 @@ def test_batch_parser_lists_csv_and_json_as_supported():
     ).get_supported_extensions()
 
     assert {".csv", ".json", ".md", ".txt", ".pdf"} <= set(extensions)
+
+
+def test_batch_parser_does_not_list_csv_and_json_for_docling():
+    # The Docling parser has no branch for them.
+    batch_mod = pytest.importorskip("raganything.batch_parser")
+
+    extensions = batch_mod.BatchParser(
+        parser_type="docling", skip_installation_check=True
+    ).get_supported_extensions()
+
+    assert not {".csv", ".json"} & set(extensions)
 
 
 def test_parse_document_reads_an_upper_case_extension(tmp_path):
