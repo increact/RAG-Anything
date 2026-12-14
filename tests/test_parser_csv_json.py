@@ -52,13 +52,27 @@ def test_csv_to_markdown_escapes_pipe(tmp_path):
     assert "a\\|b" in md
 
 
-def test_csv_to_markdown_pads_short_rows(tmp_path):
+def test_csv_to_markdown_leaves_short_rows_short(tmp_path):
     csv_path = tmp_path / "ragged.csv"
     csv_path.write_text("a,b,c\n1,2\n", encoding="utf-8")
 
     md = MineruParser._csv_to_markdown(csv_path)
 
-    assert "| 1 | 2 |  |" in md
+    assert md == "| a | b | c |\n| --- | --- | --- |\n| 1 | 2 |\n"
+
+
+def test_csv_to_markdown_one_wide_row_does_not_multiply_the_file(tmp_path):
+    # Padding every row to the widest one would turn these 12 KB into
+    # nine million cells.
+    wide = ",".join(["x"] * 3000)
+    raw = "a,b,c\n" + wide + "\n" + "y\n" * 3000
+    csv_path = tmp_path / "wide.csv"
+    csv_path.write_text(raw, encoding="utf-8")
+
+    md = MineruParser._csv_to_markdown(csv_path)
+
+    assert len(md) < 8 * len(raw)
+    assert md.count("x") == 3000 and md.count("y") == 3000
 
 
 def test_csv_to_markdown_keeps_cells_beyond_the_header(tmp_path):
@@ -234,6 +248,25 @@ def test_parse_csv_file_cuts_a_long_table_into_capped_blocks_with_the_header(tmp
     ]
 
 
+def test_parse_csv_file_does_not_repeat_a_header_wider_than_a_block(tmp_path):
+    # 400 columns: the header alone is longer than a block. Repeating it
+    # over every row would multiply the size of the table.
+    header = ",".join(f"欄位{i}" for i in range(400))
+    rows = [",".join(str(i * j) for j in range(400)) for i in range(300)]
+    csv_path = tmp_path / "wide.csv"
+    csv_path.write_text("\n".join([header, *rows]) + "\n", encoding="utf-8")
+    md = MineruParser._csv_to_markdown(csv_path)
+
+    blocks = MineruParser().parse_csv_file(csv_path)
+
+    assert max(len(b["text"]) for b in blocks) <= CAP
+    total = sum(len(b["text"]) for b in blocks)
+    assert total <= len(md)
+    joined = "".join(b["text"] for b in blocks)
+    assert joined.count("欄位399") == 1
+    assert f"| {299 * 399} |" in joined
+
+
 def test_parse_json_file_returns_the_json_as_blocks_and_writes_markdown(
     tmp_path, monkeypatch
 ):
@@ -266,6 +299,59 @@ def test_parse_json_file_keeps_every_character_of_a_long_string(tmp_path):
     joined = "".join(b["text"] for b in blocks)
     assert policy in joined
     assert '"中環"' in joined and '"沙田"' in joined
+
+
+def _nested(depth: int, leaf):
+    data = leaf
+    for _ in range(depth):
+        data = [data]
+    return data
+
+
+def test_parse_json_file_does_not_indent_deeply_nested_data(tmp_path):
+    # Indented, each of the 5,000 values would sit behind 400 spaces.
+    data = _nested(200, list(range(5000)))
+    raw = json.dumps(data)
+    json_path = tmp_path / "deep.json"
+    json_path.write_text(raw, encoding="utf-8")
+
+    blocks = MineruParser().parse_json_file(json_path)
+
+    assert max(len(b["text"]) for b in blocks) <= CAP
+    joined = "".join(b["text"] for b in blocks)
+    assert len(joined) < 2 * len(raw)
+    assert json.loads(joined) == data
+
+
+def test_parse_json_file_does_not_indent_when_indentation_would_dominate(tmp_path):
+    # Within the depth limit, but every value is one digit behind 32 spaces.
+    data = _nested(15, [1] * 5000)
+    raw = json.dumps(data)
+    json_path = tmp_path / "padded.json"
+    json_path.write_text(raw, encoding="utf-8")
+
+    joined = "".join(b["text"] for b in MineruParser().parse_json_file(json_path))
+
+    assert len(joined) < 2 * len(raw)
+    assert json.loads(joined) == data
+
+
+def test_parse_json_file_indents_ordinary_nesting(tmp_path):
+    data = {"門市": [{"地區": "中環", "電話": "2555 0101"}], "層級": {"a": {"b": {"c": 1}}}}
+    json_path = tmp_path / "shops.json"
+    json_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    blocks = MineruParser().parse_json_file(json_path)
+
+    assert blocks[0]["text"] == json.dumps(data, indent=2, ensure_ascii=False)
+
+
+def test_parse_json_file_rejects_nesting_the_parser_cannot_follow(tmp_path):
+    json_path = tmp_path / "abyss.json"
+    json_path.write_text("[" * 100_000 + "]" * 100_000, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Invalid JSON"):
+        MineruParser().parse_json_file(json_path)
 
 
 def test_parse_json_file_rejects_invalid_json(tmp_path):

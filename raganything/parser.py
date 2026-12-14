@@ -515,7 +515,7 @@ class Parser:
             return [text]
 
         lines = text.split("\n")
-        if cls._is_markdown_table(lines):
+        if cls._is_markdown_table(lines, max_chars):
             header, rows = lines[:2], lines[2:]
             header_len = len(header[0]) + len(header[1]) + 2
             tables: List[List[str]] = []
@@ -544,9 +544,17 @@ class Parser:
         return cls._split_lines(lines, max_chars)
 
     @staticmethod
-    def _is_markdown_table(lines: List[str]) -> bool:
+    def _is_markdown_table(lines: List[str], max_chars: int) -> bool:
+        """
+        Whether `lines` are a table whose header is worth repeating.
+
+        A header that takes more than half a piece is not repeated: every
+        piece would carry it, and a wide header over many rows would
+        multiply the size of the text.
+        """
         return (
             len(lines) >= 3
+            and len(lines[0]) + len(lines[1]) + 2 <= max_chars // 2
             and all(line.lstrip().startswith("|") for line in lines)
             and re.fullmatch(r"\s*\|[\s:|-]*-[\s:|-]*", lines[1]) is not None
         )
@@ -1630,17 +1638,41 @@ class MineruParser(Parser):
         def esc(cell: str) -> str:
             return (cell or "").replace("|", "\\|").replace("\n", " ").strip()
 
-        # As wide as the widest row: a row longer than the header keeps its
-        # extra cells under empty column names.
-        width = max(len(row) for row in rows)
-
-        def line(row: List[str]) -> str:
-            cells = row + [""] * (width - len(row))
+        def line(cells: List[str]) -> str:
             return "| " + " | ".join(esc(c) for c in cells) + " |"
 
-        lines = [line(rows[0]), "| " + " | ".join(["---"] * width) + " |"]
+        # The header is as wide as the widest row, so a row longer than the
+        # header keeps its extra cells under empty column names. Only the
+        # header is padded: padding every row to that width would let one
+        # wide row multiply the size of a file with many short ones.
+        width = max(len(row) for row in rows)
+        header = rows[0] + [""] * (width - len(rows[0]))
+
+        lines = [line(header), "| " + " | ".join(["---"] * width) + " |"]
         lines += [line(row) for row in rows[1:]]
         return "\n".join(lines) + "\n"
+
+    # Deepest nesting a JSON file is still indented at. Indentation costs
+    # two spaces per level on every line, so indenting a deeply nested file
+    # would multiply its size; beyond this it is written on one line.
+    JSON_PRETTY_MAX_DEPTH = 16
+
+    @staticmethod
+    def _json_depth(data: Any) -> int:
+        """Nesting depth of parsed JSON, without recursion."""
+        deepest = 0
+        stack = [(data, 1)]
+        while stack:
+            value, depth = stack.pop()
+            if isinstance(value, dict):
+                children = value.values()
+            elif isinstance(value, list):
+                children = value
+            else:
+                continue
+            deepest = max(deepest, depth)
+            stack.extend((child, depth + 1) for child in children)
+        return deepest
 
     @classmethod
     def _json_to_pretty_text(cls, json_path: Path) -> str:
@@ -1651,7 +1683,18 @@ class MineruParser(Parser):
             data = _json.loads(raw)
         except _json.JSONDecodeError as e:
             raise ValueError(f"Invalid JSON in {json_path.name}: {e}") from e
-        return _json.dumps(data, indent=2, ensure_ascii=False)
+        except RecursionError as e:
+            raise ValueError(
+                f"Invalid JSON in {json_path.name}: nested too deeply"
+            ) from e
+        compact = _json.dumps(data, ensure_ascii=False)
+        if cls._json_depth(data) > cls.JSON_PRETTY_MAX_DEPTH:
+            return compact
+        pretty = _json.dumps(data, indent=2, ensure_ascii=False)
+        # Many small values under several levels are mostly indentation.
+        if len(pretty) > 4 * len(compact) + 1024:
+            return compact
+        return pretty
 
     @staticmethod
     def _fence_json(pretty: str) -> str:

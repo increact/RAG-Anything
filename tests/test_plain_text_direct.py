@@ -146,6 +146,21 @@ class TestBlockSizeCap:
         assert joined.count("長") == 2 * CAP
         assert "| 0 | 短 |" in joined and "| 2 | 短 |" in joined
 
+    def test_a_table_header_wider_than_half_a_block_is_not_repeated(self):
+        header = "| " + " | ".join(f"欄位{i}" for i in range(120)) + " |"
+        separator = "| " + " | ".join(["---"] * 120) + " |"
+        rows = [f"| {i} | 值 |" for i in range(400)]
+        assert len(header) > CAP // 2
+        table = "\n".join([header, separator, *rows])
+
+        blocks = Parser._text_to_content_blocks(table, is_markdown=True)
+
+        assert max(len(b["text"]) for b in blocks) <= CAP
+        joined = "\n".join(b["text"] for b in blocks)
+        assert joined.count("欄位119") == 1
+        assert sum(len(b["text"]) for b in blocks) <= len(table)
+        assert all(row in joined for row in rows)
+
     def test_a_custom_cap_is_honoured(self):
         blocks = Parser._text_to_content_blocks(
             "aaaa bbbb.\ncccc dddd.\neeee ffff.", is_markdown=False, max_chars=12
