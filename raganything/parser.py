@@ -682,6 +682,38 @@ class Parser:
             text_content, is_markdown=text_path.suffix.lower() == ".md"
         )
 
+    def parse_text_file(
+        self,
+        text_path: Union[str, Path],
+        output_dir: Optional[str] = None,
+        lang: Optional[str] = None,
+        **kwargs,
+    ) -> List[Dict[str, Any]]:
+        """
+        Parse a plain text or markdown file directly into content blocks.
+
+        These files used to be rendered to PDF with ReportLab and read back
+        through the OCR pipeline, which lost whatever the PDF could not show:
+        every Chinese character without the right font, and anything wider
+        than the page.
+
+        Args:
+            text_path: Path to the text file (.txt, .md)
+            output_dir: Where the text is also written as `<stem>.md`
+            lang: Accepted for signature compatibility; no OCR is involved
+            **kwargs: Accepted for signature compatibility
+
+        Returns:
+            List[Dict[str, Any]]: List of content blocks
+        """
+        text_path = Path(text_path)
+        if not text_path.exists():
+            raise FileNotFoundError(f"Text file does not exist: {text_path}")
+        if text_path.suffix.lower() not in self.TEXT_FORMATS:
+            raise ValueError(f"Unsupported text format: {text_path.suffix}")
+
+        return self.parse_text_direct(text_path, output_dir)
+
     @classmethod
     def _process_inline_markdown(cls, text: str) -> str:
         """
@@ -1519,40 +1551,6 @@ class MineruParser(Parser):
 
         except Exception as e:
             self.logger.error(f"Error in parse_office_doc: {str(e)}")
-            raise
-
-    def parse_text_file(
-        self,
-        text_path: Union[str, Path],
-        output_dir: Optional[str] = None,
-        lang: Optional[str] = None,
-        **kwargs,
-    ) -> List[Dict[str, Any]]:
-        """
-        Parse text file by first converting to PDF, then parsing with MinerU 2.0
-
-        Supported formats: .txt, .md
-
-        Args:
-            text_path: Path to the text file (.txt, .md)
-            output_dir: Output directory path
-            lang: Document language for OCR optimization
-            **kwargs: Additional parameters for mineru command
-
-        Returns:
-            List[Dict[str, Any]]: List of content blocks
-        """
-        try:
-            # Convert text file to PDF using base class method
-            pdf_path = self.convert_text_to_pdf(text_path, output_dir)
-
-            # Parse the converted PDF
-            return self.parse_pdf(
-                pdf_path=pdf_path, output_dir=output_dir, lang=lang, **kwargs
-            )
-
-        except Exception as e:
-            self.logger.error(f"Error in parse_text_file: {str(e)}")
             raise
 
     def parse_csv_file(

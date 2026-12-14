@@ -252,3 +252,55 @@ class TestParseTextDirect:
     def test_missing_file_raises(self, tmp_path):
         with pytest.raises(FileNotFoundError):
             MineruParser().parse_text_direct(tmp_path / "absent.txt")
+
+
+class TestNoPdfRoundTrip:
+    """.md and .txt never touch the PDF path."""
+
+    @pytest.fixture(autouse=True)
+    def _forbid_pdf(self, monkeypatch):
+        def fail(*args, **kwargs):
+            raise AssertionError("text parsing must not render a PDF")
+
+        monkeypatch.setattr(Parser, "convert_text_to_pdf", classmethod(fail))
+        monkeypatch.setattr(MineruParser, "parse_pdf", fail)
+
+    def test_parse_document_reads_txt_directly(self, tmp_path):
+        f = tmp_path / "doc.txt"
+        f.write_text("Direct content.\n", encoding="utf-8")
+
+        blocks = MineruParser().parse_document(f)
+
+        assert blocks == [{"type": "text", "text": "Direct content.", "page_idx": 0}]
+
+    def test_parse_document_reads_md_directly_with_the_worker_arguments(self, tmp_path):
+        f = tmp_path / "upload" / "tmpab12cd34.md"
+        f.parent.mkdir()
+        f.write_text("# 標題\n\n內文。\n", encoding="utf-8")
+        out = tmp_path / "out"
+
+        # The arguments the worker passes for every document.
+        blocks = MineruParser().parse_document(
+            str(f),
+            method="auto",
+            output_dir=str(out),
+            lang="ch",
+            device="cpu",
+            formula=False,
+            table=True,
+            backend="pipeline",
+        )
+
+        assert [b["text"] for b in blocks] == ["標題", "內文。"]
+        assert blocks[0]["text_level"] == 1
+        assert (out / "tmpab12cd34.md").read_text(encoding="utf-8") == "# 標題\n\n內文。\n"
+
+    def test_parse_text_file_rejects_a_non_text_extension(self, tmp_path):
+        f = tmp_path / "doc.docx"
+        f.write_text("not text", encoding="utf-8")
+        with pytest.raises(ValueError):
+            MineruParser().parse_text_file(f)
+
+    def test_parse_text_file_raises_for_a_missing_file(self, tmp_path):
+        with pytest.raises(FileNotFoundError):
+            MineruParser().parse_text_file(tmp_path / "absent.txt")
