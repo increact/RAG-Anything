@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import argparse
 import base64
+import re
 import subprocess
 import tempfile
 import logging
@@ -54,6 +55,12 @@ class Parser:
     OFFICE_FORMATS = {".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx"}
     IMAGE_FORMATS = {".png", ".jpeg", ".jpg", ".bmp", ".tiff", ".tif", ".gif", ".webp"}
     TEXT_FORMATS = {".txt", ".md"}
+
+    # Largest content block built straight from text, in characters. The
+    # consumer packs blocks into chunks but never splits one, so a block
+    # without this cap (a file with no blank line, a long table) would
+    # become one oversized chunk.
+    TEXT_BLOCK_MAX_CHARS = 1000
 
     # Class-level logger
     logger = logging.getLogger(__name__)
@@ -227,25 +234,7 @@ class Parser:
                 raise ValueError(f"Unsupported text format: {text_path.suffix}")
 
             # Read the text content
-            try:
-                with open(text_path, "r", encoding="utf-8") as f:
-                    text_content = f.read()
-            except UnicodeDecodeError:
-                # Try with different encodings
-                for encoding in ["gbk", "latin-1", "cp1252"]:
-                    try:
-                        with open(text_path, "r", encoding=encoding) as f:
-                            text_content = f.read()
-                        cls.logger.info(
-                            f"Successfully read file with {encoding} encoding"
-                        )
-                        break
-                    except UnicodeDecodeError:
-                        continue
-                else:
-                    raise RuntimeError(
-                        f"Could not decode text file {text_path.name} with any supported encoding"
-                    )
+            text_content = cls._read_text_with_fallback(text_path)
 
             # Prepare output directory
             if output_dir:
@@ -441,6 +430,255 @@ class Parser:
         except Exception as e:
             cls.logger.error(f"Error in convert_text_to_pdf: {str(e)}")
             raise
+
+    @classmethod
+    def _read_text_with_fallback(cls, text_path: Union[str, Path]) -> str:
+        """
+        Read a text file whose encoding is not known.
+
+        UTF-8 first (a BOM is dropped), then UTF-16 when a BOM says so, then
+        the two legacy Chinese encodings, then Latin-1, which accepts any
+        byte. Line endings come back as "\\n".
+        """
+        raw = Path(text_path).read_bytes()
+
+        def decoded() -> str:
+            if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+                try:
+                    return raw.decode("utf-16")
+                except UnicodeDecodeError:
+                    pass
+            try:
+                return raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                pass
+
+            candidates: Dict[str, str] = {}
+            for encoding in ("gb18030", "cp950"):
+                try:
+                    candidates[encoding] = raw.decode(encoding)
+                except UnicodeDecodeError:
+                    continue
+            if candidates:
+                encoding = next(iter(candidates))
+                if len(candidates) == 2:
+                    encoding = cls._guess_legacy_chinese_encoding(raw)
+                cls.logger.info(f"Successfully read file with {encoding} encoding")
+                return candidates[encoding]
+
+            cls.logger.info("Successfully read file with latin-1 encoding")
+            return raw.decode("latin-1")
+
+        return decoded().replace("\r\n", "\n").replace("\r", "\n")
+
+    @staticmethod
+    def _guess_legacy_chinese_encoding(raw: bytes) -> str:
+        """
+        Tell Big5 (cp950) from GBK when the bytes decode as both.
+
+        Most byte pairs are valid in both, so this counts the pairs that only
+        everyday text of one of them produces. Big5 puts its common
+        characters under lead bytes 0xA4-0xC6 and uses trail bytes below
+        0x7F; GB2312 never has a trail byte below 0xA1 and puts half of its
+        common characters under lead bytes 0xC7-0xD7, where Big5 has only
+        rare ones. A tie goes to GBK.
+        """
+        big5 = gbk = 0
+        i = 0
+        while i < len(raw) - 1:
+            lead, trail = raw[i], raw[i + 1]
+            if lead < 0x81:
+                i += 1
+                continue
+            if 0x40 <= trail <= 0x7E and 0xA1 <= lead <= 0xC6:
+                big5 += 1
+            elif 0xA4 <= lead <= 0xAF and trail >= 0xA1:
+                big5 += 1
+            elif 0xC7 <= lead <= 0xD7 and trail >= 0xA1:
+                gbk += 1
+            i += 2
+        return "cp950" if big5 > gbk else "gb18030"
+
+    @classmethod
+    def _split_oversized_text(cls, text: str, max_chars: int) -> List[str]:
+        """
+        Cut `text` into pieces of at most `max_chars`, losing nothing.
+
+        A markdown table is cut between rows and every piece repeats the
+        header, so each piece is still a table. Other text is cut at line
+        ends, a line that is itself too long at sentence ends, and a sentence
+        that is still too long wherever the limit falls.
+        """
+        if len(text) <= max_chars:
+            return [text]
+
+        lines = text.split("\n")
+        if cls._is_markdown_table(lines):
+            header, rows = lines[:2], lines[2:]
+            header_len = len(header[0]) + len(header[1]) + 2
+            tables: List[List[str]] = []
+            current: List[str] = []
+            current_len = header_len
+            for row in rows:
+                if current and current_len + len(row) + 1 > max_chars:
+                    tables.append(current)
+                    current, current_len = [], header_len
+                current.append(row)
+                current_len += len(row) + 1
+            if current:
+                tables.append(current)
+
+            pieces: List[str] = []
+            for table_rows in tables:
+                piece = "\n".join(header + table_rows)
+                if len(piece) <= max_chars:
+                    pieces.append(piece)
+                else:
+                    # One row alone is over the limit: the size bound matters
+                    # more than this row's table shape.
+                    pieces.extend(cls._split_lines(piece.split("\n"), max_chars))
+            return pieces
+
+        return cls._split_lines(lines, max_chars)
+
+    @staticmethod
+    def _is_markdown_table(lines: List[str]) -> bool:
+        return (
+            len(lines) >= 3
+            and all(line.lstrip().startswith("|") for line in lines)
+            and re.fullmatch(r"\s*\|[\s:|-]*-[\s:|-]*", lines[1]) is not None
+        )
+
+    @classmethod
+    def _split_lines(cls, lines: List[str], max_chars: int) -> List[str]:
+        """Pack whole lines into pieces of at most `max_chars`."""
+        pieces: List[str] = []
+        current = ""
+        for line in lines:
+            for segment in cls._split_long_line(line, max_chars):
+                if not current:
+                    current = segment
+                elif len(current) + 1 + len(segment) > max_chars:
+                    pieces.append(current)
+                    current = segment
+                else:
+                    current = f"{current}\n{segment}"
+        if current:
+            pieces.append(current)
+        return pieces
+
+    @staticmethod
+    def _split_long_line(line: str, max_chars: int) -> List[str]:
+        """Cut one line at sentence ends; a longer sentence at the limit."""
+        if len(line) <= max_chars:
+            return [line]
+
+        segments: List[str] = []
+        current = ""
+        for sentence in re.split(r"(?<=[。！？!?；;])|(?<=\.)(?=\s)", line):
+            if not sentence:
+                continue
+            if len(current) + len(sentence) <= max_chars:
+                current += sentence
+                continue
+            if current:
+                segments.append(current)
+                current = ""
+            while len(sentence) > max_chars:
+                segments.append(sentence[:max_chars])
+                sentence = sentence[max_chars:]
+            current = sentence
+        if current:
+            segments.append(current)
+        return segments
+
+    @classmethod
+    def _text_to_content_blocks(
+        cls,
+        text_content: str,
+        is_markdown: bool,
+        max_chars: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Split raw text into MinerU-style content blocks.
+
+        Paragraphs are delimited by blank lines; in markdown, an ATX heading
+        (`# ...`) becomes its own block carrying `text_level`, matching how
+        MinerU marks headings in its content list. No block is longer than
+        `max_chars` (default `TEXT_BLOCK_MAX_CHARS`).
+        """
+        limit = max_chars or cls.TEXT_BLOCK_MAX_CHARS
+        lines = text_content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+        blocks: List[Dict[str, Any]] = []
+        paragraph: List[str] = []
+
+        def flush() -> None:
+            if paragraph:
+                for piece in cls._split_oversized_text("\n".join(paragraph), limit):
+                    blocks.append({"type": "text", "text": piece, "page_idx": 0})
+                paragraph.clear()
+
+        for line in lines:
+            stripped = line.strip()
+            if not stripped:
+                flush()
+                continue
+            if is_markdown:
+                heading = re.match(r"^(#{1,6})\s+(.+)$", stripped)
+                if heading:
+                    flush()
+                    blocks.append(
+                        {
+                            "type": "text",
+                            "text": heading.group(2).strip(),
+                            "text_level": len(heading.group(1)),
+                            "page_idx": 0,
+                        }
+                    )
+                    continue
+            paragraph.append(line.rstrip())
+        flush()
+
+        return blocks
+
+    def parse_text_direct(
+        self,
+        text_path: Union[str, Path],
+        output_dir: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Read a text file straight into content blocks.
+
+        The content is already text, so nothing is rendered or recognised:
+        a PDF render followed by OCR is slower and loses whatever does not
+        fit the page or the font.
+
+        Args:
+            text_path: The text file; `.md` is read as markdown (headings),
+                       anything else as plain text
+            output_dir: When given, the text is also written to
+                        `<output_dir>/<stem>.md`, where the worker looks for
+                        the markdown of a parsed document
+
+        Returns:
+            List[Dict[str, Any]]: List of content blocks
+        """
+        text_path = Path(text_path)
+        if not text_path.exists():
+            raise FileNotFoundError(f"Text file does not exist: {text_path}")
+
+        text_content = self._read_text_with_fallback(text_path)
+
+        if output_dir:
+            md_path = Path(output_dir) / f"{text_path.stem}.md"
+            if md_path.resolve() != text_path.resolve():
+                md_path.parent.mkdir(parents=True, exist_ok=True)
+                md_path.write_text(text_content, encoding="utf-8")
+
+        return self._text_to_content_blocks(
+            text_content, is_markdown=text_path.suffix.lower() == ".md"
+        )
 
     @classmethod
     def _process_inline_markdown(cls, text: str) -> str:
