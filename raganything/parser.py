@@ -55,6 +55,8 @@ class Parser:
     OFFICE_FORMATS = {".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx"}
     IMAGE_FORMATS = {".png", ".jpeg", ".jpg", ".bmp", ".tiff", ".tif", ".gif", ".webp"}
     TEXT_FORMATS = {".txt", ".md"}
+    CSV_FORMATS = {".csv"}
+    JSON_FORMATS = {".json"}
 
     # Largest content block built straight from text, in characters. The
     # consumer packs blocks into chunks but never splits one, so a block
@@ -1553,6 +1555,133 @@ class MineruParser(Parser):
             self.logger.error(f"Error in parse_text_file: {str(e)}")
             raise
 
+    def parse_csv_file(
+        self,
+        csv_path: Union[str, Path],
+        output_dir: Optional[str] = None,
+        lang: Optional[str] = None,
+        **kwargs,
+    ) -> List[Dict[str, Any]]:
+        """
+        Parse CSV as a Markdown table, read straight into content blocks.
+
+        A long table comes back as several blocks and each repeats the header
+        row. `lang` and extra arguments are accepted for signature
+        compatibility: nothing is rendered or recognised.
+        """
+        csv_path = Path(csv_path)
+        if not csv_path.exists():
+            raise FileNotFoundError(f"CSV file does not exist: {csv_path}")
+
+        md_content = self._csv_to_markdown(csv_path)
+        self._write_markdown_output(csv_path, md_content, output_dir)
+        return self._text_to_content_blocks(md_content, is_markdown=True)
+
+    def parse_json_file(
+        self,
+        json_path: Union[str, Path],
+        output_dir: Optional[str] = None,
+        lang: Optional[str] = None,
+        **kwargs,
+    ) -> List[Dict[str, Any]]:
+        """
+        Parse JSON as pretty-printed text, read straight into content blocks.
+
+        `lang` and extra arguments are accepted for signature compatibility:
+        nothing is rendered or recognised.
+        """
+        json_path = Path(json_path)
+        if not json_path.exists():
+            raise FileNotFoundError(f"JSON file does not exist: {json_path}")
+
+        pretty = self._json_to_pretty_text(json_path)
+        self._write_markdown_output(
+            json_path, self._fence_json(pretty), output_dir
+        )
+        # The blocks carry the JSON itself: a code fence is markup for a
+        # reader of the markdown, and is_markdown=False keeps a line that
+        # starts with "#" from being read as a heading.
+        return self._text_to_content_blocks(pretty, is_markdown=False)
+
+    @classmethod
+    def _csv_to_markdown(cls, csv_path: Path) -> str:
+        """
+        The CSV as one Markdown table; "" when it has no row.
+
+        No title is added: the worker hands over a temporary file, so the
+        file's name says nothing about the document.
+        """
+        import csv as _csv
+        import io
+
+        raw = cls._read_text_with_fallback(csv_path)
+        try:
+            dialect = (
+                _csv.Sniffer().sniff(raw[:4096], delimiters=",;\t|")
+                if raw.strip()
+                else _csv.excel
+            )
+        except _csv.Error:
+            dialect = _csv.excel
+
+        reader = _csv.reader(io.StringIO(raw), dialect)
+        rows = [row for row in reader if row]
+        if not rows:
+            return ""
+
+        def esc(cell: str) -> str:
+            return (cell or "").replace("|", "\\|").replace("\n", " ").strip()
+
+        # As wide as the widest row: a row longer than the header keeps its
+        # extra cells under empty column names.
+        width = max(len(row) for row in rows)
+
+        def line(row: List[str]) -> str:
+            cells = row + [""] * (width - len(row))
+            return "| " + " | ".join(esc(c) for c in cells) + " |"
+
+        lines = [line(rows[0]), "| " + " | ".join(["---"] * width) + " |"]
+        lines += [line(row) for row in rows[1:]]
+        return "\n".join(lines) + "\n"
+
+    @classmethod
+    def _json_to_pretty_text(cls, json_path: Path) -> str:
+        import json as _json
+
+        raw = cls._read_text_with_fallback(json_path)
+        try:
+            data = _json.loads(raw)
+        except _json.JSONDecodeError as e:
+            raise ValueError(f"Invalid JSON in {json_path.name}: {e}") from e
+        return _json.dumps(data, indent=2, ensure_ascii=False)
+
+    @staticmethod
+    def _fence_json(pretty: str) -> str:
+        return f"```json\n{pretty}\n```\n"
+
+    @classmethod
+    def _json_to_markdown(cls, json_path: Path) -> str:
+        """The JSON, pretty-printed inside a fenced code block."""
+        return cls._fence_json(cls._json_to_pretty_text(json_path))
+
+    @staticmethod
+    def _write_markdown_output(
+        source_path: Path,
+        content: str,
+        output_dir: Optional[str],
+    ) -> Optional[Path]:
+        """
+        Write `content` to `<output_dir>/<stem>.md`, where the worker reads
+        the markdown of a parsed document. Nothing is written without an
+        output directory.
+        """
+        if not output_dir:
+            return None
+        md_path = Path(output_dir) / f"{source_path.stem}.md"
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(content, encoding="utf-8")
+        return md_path
+
     def parse_document(
         self,
         file_path: Union[str, Path],
@@ -1595,6 +1724,10 @@ class MineruParser(Parser):
             return self.parse_office_doc(file_path, output_dir, lang, **kwargs)
         elif ext in self.TEXT_FORMATS:
             return self.parse_text_file(file_path, output_dir, lang, **kwargs)
+        elif ext in self.CSV_FORMATS:
+            return self.parse_csv_file(file_path, output_dir, lang, **kwargs)
+        elif ext in self.JSON_FORMATS:
+            return self.parse_json_file(file_path, output_dir, lang, **kwargs)
         else:
             # For unsupported file types, try as PDF
             self.logger.warning(

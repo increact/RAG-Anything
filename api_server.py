@@ -365,7 +365,8 @@ app = FastAPI(
     * **Office Documents**: DOC, DOCX, PPT, PPTX, XLS, XLSX (requires LibreOffice)
     * **Images**: JPG, PNG, BMP, TIFF, GIF, WebP (supports OCR)
     * **Text**: TXT, MD
-    
+    * **Structured**: CSV, JSON (rendered via Markdown pipeline)
+
     ## Usage Instructions
     
     1. Upload document to `/api/v1/process` endpoint

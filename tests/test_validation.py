@@ -130,6 +130,8 @@ def test_redact_url_handles_empty_and_none():
     ("report.pdf", ".pdf"),
     ("IMAGE.PNG", ".png"),
     ("doc.docx", ".docx"),
+    ("data.csv", ".csv"),
+    ("payload.json", ".json"),
     ("noext", ""),
     ("", ""),
     (None, ""),
