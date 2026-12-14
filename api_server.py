@@ -364,8 +364,8 @@ app = FastAPI(
     * **PDF**: Full support, including OCR, table, and formula extraction
     * **Office Documents**: DOC, DOCX, PPT, PPTX, XLS, XLSX (requires LibreOffice)
     * **Images**: JPG, PNG, BMP, TIFF, GIF, WebP (supports OCR)
-    * **Text**: TXT, MD
-    * **Structured**: CSV, JSON (rendered via Markdown pipeline)
+    * **Text**: TXT, MD (read as text, no OCR)
+    * **Structured**: CSV (as a Markdown table), JSON (pretty-printed), read as text
 
     ## Usage Instructions
     

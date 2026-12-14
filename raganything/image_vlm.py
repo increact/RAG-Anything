@@ -49,7 +49,10 @@ def detect_image_mime(path: str) -> Optional[str]:
         return "image/png"
     if head[:6] in (b"GIF87a", b"GIF89a"):
         return "image/gif"
-    if head.startswith(b"BM"):
+    # "BM" alone is two letters any text can start with (a CSV column named
+    # BMI); a BMP header follows them with a file size and two reserved
+    # words that are zero.
+    if head.startswith(b"BM") and len(head) >= 10 and head[6:10] == b"\x00" * 4:
         return "image/bmp"
     if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
         return "image/webp"

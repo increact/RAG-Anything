@@ -51,12 +51,22 @@ def test_detect_image_mime_returns_mime(tmp_path, magic, expected_mime):
     b"hello world",            # plain text
     b"",                       # empty file
     b"\x00\x01\x02",          # under 4 bytes
+    b"BMI,weight,height\n22.5,70,176\n",  # CSV whose first column is BMI
+    b"BMW sales report 2026\n",            # text that starts with BM
 ])
 def test_detect_image_mime_rejects_non_images(tmp_path, payload):
     f = tmp_path / "x.png"     # named .png but actually not an image
     f.write_bytes(payload)
     assert image_vlm.detect_image_mime(str(f)) is None
     assert image_vlm.is_image_by_content(str(f)) is False
+
+
+def test_detect_image_mime_reads_a_real_bmp_header(tmp_path):
+    # "BM", file size 0x46 little-endian, two reserved words of zero,
+    # pixel data offset 0x36: what every BMP writer emits.
+    f = tmp_path / "upload.bin"
+    f.write_bytes(b"BM\x46\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00" + b"\x00" * 56)
+    assert image_vlm.detect_image_mime(str(f)) == "image/bmp"
 
 
 def test_detect_image_mime_returns_none_for_missing_file(tmp_path):
