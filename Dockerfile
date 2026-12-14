@@ -13,8 +13,9 @@ WORKDIR /app
 # fonts-noto-cjk: LibreOffice lays out Chinese, Japanese and Korean text with
 #   it when it converts an Office file to PDF. With only Droid Sans Fallback
 #   (pulled in by other packages) lines of a .docx are dropped from the PDF.
-# fonts-wqy-microhei: the font ReportLab embeds when a .md/.txt file is turned
-#   into a PDF (raganything/parser.py); without it every CJK character is a box.
+# fonts-wqy-microhei: the font ReportLab embeds when text is turned into a PDF
+#   (Parser.convert_text_to_pdf); without it every CJK character is a box. The
+#   worker reads .md/.txt/.csv/.json as text and no longer goes that way.
 RUN apt-get update && apt-get install -y \
     build-essential \
     libreoffice \

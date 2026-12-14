@@ -97,6 +97,52 @@ def test_csv_to_markdown_puts_a_multi_line_cell_on_one_row(tmp_path):
     assert "| 1 | first line second line |" in md
 
 
+def test_csv_to_markdown_reads_a_doubled_quote_far_into_the_file(tmp_path):
+    # Excel writes a quote inside a cell as two quotes. The first rows have
+    # quoted cells and no doubled quote, which is what the format guess sees.
+    plain = [f'P-{i:04d},"第{i}號產品","備註, 第{i}項"' for i in range(300)]
+    late = 'P-9001,"15"" 顯示器","客人說""很好"", 會再買"'
+    multiline = 'P-9002,"鍵盤","第一行\n第二行"'
+    csv_path = tmp_path / "export.csv"
+    csv_path.write_text(
+        "\n".join(["編號,名稱,備註", *plain, late, multiline]) + "\n", encoding="utf-8"
+    )
+
+    lines = MineruParser._csv_to_markdown(csv_path).splitlines()
+
+    assert lines[-2] == '| P-9001 | 15" 顯示器 | 客人說"很好", 會再買 |'
+    assert lines[-1] == "| P-9002 | 鍵盤 | 第一行 第二行 |"
+    assert len(lines) == 2 + 302
+
+
+def test_csv_to_markdown_keeps_every_row_after_an_unclosed_quote(tmp_path):
+    # The quote swallows the rest of the file into one cell, which is over
+    # the csv module's field limit in a file this size.
+    rows = [f"{i},第{i}列的備註" for i in range(2, 20002)]
+    csv_path = tmp_path / "broken.csv"
+    csv_path.write_text(
+        "\n".join(["id,note", '1,"unbalanced', *rows]) + "\n", encoding="utf-8"
+    )
+
+    lines = MineruParser._csv_to_markdown(csv_path).splitlines()
+
+    assert lines[0] == "| id | note |"
+    assert lines[2] == '| 1 | "unbalanced |'
+    assert lines[-1] == "| 20001 | 第20001列的備註 |"
+    assert len(lines) == 2 + 20001
+
+
+def test_parse_csv_file_keeps_a_cell_too_long_for_the_csv_module(tmp_path):
+    cell = "這個儲存格很長。" * 20000
+    csv_path = tmp_path / "huge-cell.csv"
+    csv_path.write_text(f"id,note\n1,{cell}\n", encoding="utf-8")
+
+    blocks = MineruParser().parse_csv_file(csv_path)
+
+    assert max(len(b["text"]) for b in blocks) <= CAP
+    assert "".join(b["text"] for b in blocks).count("這個儲存格很長。") == 20000
+
+
 def test_csv_to_markdown_skips_blank_lines(tmp_path):
     csv_path = tmp_path / "gaps.csv"
     csv_path.write_text("a,b\n\n1,2\n\n\n3,4\n", encoding="utf-8")
@@ -274,12 +320,12 @@ def test_parse_json_file_returns_the_json_as_blocks_and_writes_markdown(
     monkeypatch.setattr(MineruParser, "parse_pdf", _no_pdf)
     json_path = tmp_path / "upload" / "spec.json"
     json_path.parent.mkdir()
-    json_path.write_text('{"k":"v","# not a heading":1}', encoding="utf-8")
+    json_path.write_text('{"k":"v","n":1}', encoding="utf-8")
     out = tmp_path / "out"
 
     blocks = MineruParser().parse_json_file(json_path, output_dir=str(out))
 
-    pretty = '{\n  "k": "v",\n  "# not a heading": 1\n}'
+    pretty = '{\n  "k": "v",\n  "n": 1\n}'
     assert blocks == [{"type": "text", "text": pretty, "page_idx": 0}]
     assert (out / "spec.md").read_text(encoding="utf-8") == f"```json\n{pretty}\n```\n"
 
@@ -321,6 +367,20 @@ def test_parse_json_file_does_not_indent_deeply_nested_data(tmp_path):
     joined = "".join(b["text"] for b in blocks)
     assert len(joined) < 2 * len(raw)
     assert json.loads(joined) == data
+
+
+def test_parse_json_file_writes_data_nested_past_the_depth_limit_on_one_line(tmp_path):
+    # Long text under 40 levels: indenting it would not quadruple its size,
+    # so only the depth limit applies here.
+    data = _nested(40, {"說明": "很長的文字" * 400})
+    compact = json.dumps(data, ensure_ascii=False)
+    assert len(json.dumps(data, indent=2, ensure_ascii=False)) < 4 * len(compact)
+    json_path = tmp_path / "deep-text.json"
+    json_path.write_text(compact, encoding="utf-8")
+
+    blocks = MineruParser().parse_json_file(json_path)
+
+    assert "".join(b["text"] for b in blocks) == compact
 
 
 def test_parse_json_file_does_not_indent_when_indentation_would_dominate(tmp_path):
@@ -394,6 +454,16 @@ def test_parse_document_routes_json(tmp_path):
     with patch.object(MineruParser, "parse_json_file", return_value=[]) as m:
         parser.parse_document(json_path)
     m.assert_called_once()
+
+
+def test_batch_parser_lists_csv_and_json_as_supported():
+    batch_mod = pytest.importorskip("raganything.batch_parser")
+
+    extensions = batch_mod.BatchParser(
+        skip_installation_check=True
+    ).get_supported_extensions()
+
+    assert {".csv", ".json", ".md", ".txt", ".pdf"} <= set(extensions)
 
 
 def test_parse_document_reads_an_upper_case_extension(tmp_path):

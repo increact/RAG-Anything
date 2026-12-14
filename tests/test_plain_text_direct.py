@@ -69,6 +69,18 @@ class TestTextToContentBlocks:
         assert blocks[0]["text"] == "# not a heading in plain text"
         assert "text_level" not in blocks[0]
 
+    @pytest.mark.parametrize("fence", ["```", "~~~"])
+    def test_a_comment_inside_a_code_fence_is_not_a_heading(self, fence):
+        text = f"# 安裝\n\n{fence}bash\n# install deps\npip install x\n{fence}\n\n## 下一步\n"
+
+        blocks = Parser._text_to_content_blocks(text, is_markdown=True)
+
+        assert [(b["text"], b.get("text_level")) for b in blocks] == [
+            ("安裝", 1),
+            (f"{fence}bash\n# install deps\npip install x\n{fence}", None),
+            ("下一步", 2),
+        ]
+
     def test_blank_text_yields_no_blocks(self):
         assert Parser._text_to_content_blocks("\n\n  \n\t\n", is_markdown=True) == []
         assert Parser._text_to_content_blocks("", is_markdown=False) == []
@@ -161,6 +173,31 @@ class TestBlockSizeCap:
         assert sum(len(b["text"]) for b in blocks) <= len(table)
         assert all(row in joined for row in rows)
 
+    def test_a_heading_longer_than_the_cap_is_cut_as_text(self):
+        # A file with no line break that happens to start with "# ".
+        body = "這是一份沒有換行的文件。" * 500
+        blocks = Parser._text_to_content_blocks("# " + body, is_markdown=True)
+
+        assert max(len(b["text"]) for b in blocks) <= CAP
+        assert all("text_level" not in b for b in blocks)
+        assert "".join(b["text"] for b in blocks) == "# " + body
+
+    def test_a_heading_at_the_cap_is_still_a_heading(self):
+        title = "題" * CAP
+        blocks = Parser._text_to_content_blocks("## " + title, is_markdown=True)
+
+        assert blocks == [
+            {"type": "text", "text": title, "text_level": 2, "page_idx": 0}
+        ]
+
+    def test_a_long_run_of_spaces_leaves_no_empty_block(self):
+        text = "列A" + " " * (2 * CAP + 500) + "列B"
+        blocks = Parser._text_to_content_blocks(text, is_markdown=False)
+
+        assert all(b["text"].strip() for b in blocks)
+        joined = "".join(b["text"] for b in blocks)
+        assert "列A" in joined and "列B" in joined
+
     def test_a_custom_cap_is_honoured(self):
         blocks = Parser._text_to_content_blocks(
             "aaaa bbbb.\ncccc dddd.\neeee ffff.", is_markdown=False, max_chars=12
@@ -212,6 +249,32 @@ class TestReadTextWithFallback:
         self, tmp_path, text, encoding
     ):
         assert self._read(tmp_path, text.encode(encoding)) == text
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "深水埗",
+            "滙豐銀行",
+            "我哋嘅產品好好用，喺深水埗同銅鑼灣都有得賣。",
+            "分店,地址\n深水埗店,九龍深水埗福華街\n",
+        ],
+    )
+    def test_big5_with_hong_kong_characters(self, tmp_path, text):
+        # 埗, 滙, 哋, 嘅, 喺 are in Big5-HKSCS and not in cp950.
+        raw = text.encode("big5hkscs")
+        with pytest.raises(UnicodeDecodeError):
+            raw.decode("cp950")
+
+        assert self._read(tmp_path, raw) == text
+
+    def test_text_too_short_to_tell_big5_from_gbk_is_read_as_gbk(self, tmp_path):
+        # Both bytes pairs are everyday characters in either encoding, so
+        # nothing in the file says which it is. GBK is what was tried first
+        # before, and stays the answer.
+        raw = "價錢".encode("cp950")
+        assert raw == "基窥".encode("gbk")
+
+        assert self._read(tmp_path, raw) == "基窥"
 
     def test_crlf_is_normalised(self, tmp_path):
         assert self._read(tmp_path, b"a\r\nb\rc\n") == "a\nb\nc\n"

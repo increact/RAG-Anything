@@ -455,18 +455,26 @@ class Parser:
             except UnicodeDecodeError:
                 pass
 
+            # One reading per family. Big5 is tried as cp950 (what Windows
+            # writes) and then as Big5-HKSCS, which adds the Hong Kong
+            # characters (埗, 滙, 哋, 嘅) cp950 has no code for.
             candidates: Dict[str, str] = {}
-            for encoding in ("gb18030", "cp950"):
-                try:
-                    candidates[encoding] = raw.decode(encoding)
-                except UnicodeDecodeError:
-                    continue
+            for family, encodings in (
+                ("gbk", ("gb18030",)),
+                ("big5", ("cp950", "big5hkscs")),
+            ):
+                for encoding in encodings:
+                    try:
+                        candidates[family] = raw.decode(encoding)
+                    except UnicodeDecodeError:
+                        continue
+                    break
             if candidates:
-                encoding = next(iter(candidates))
+                family = next(iter(candidates))
                 if len(candidates) == 2:
-                    encoding = cls._guess_legacy_chinese_encoding(raw)
-                cls.logger.info(f"Successfully read file with {encoding} encoding")
-                return candidates[encoding]
+                    family = cls._guess_legacy_chinese_encoding(raw)
+                cls.logger.info(f"Successfully read file as {family}")
+                return candidates[family]
 
             cls.logger.info("Successfully read file with latin-1 encoding")
             return raw.decode("latin-1")
@@ -476,14 +484,19 @@ class Parser:
     @staticmethod
     def _guess_legacy_chinese_encoding(raw: bytes) -> str:
         """
-        Tell Big5 (cp950) from GBK when the bytes decode as both.
+        Tell Big5 from GBK when the bytes decode as both: "big5" or "gbk".
 
         Most byte pairs are valid in both, so this counts the pairs that only
         everyday text of one of them produces. Big5 puts its common
         characters under lead bytes 0xA4-0xC6 and uses trail bytes below
         0x7F; GB2312 never has a trail byte below 0xA1 and puts half of its
         common characters under lead bytes 0xC7-0xD7, where Big5 has only
-        rare ones. A tie goes to GBK.
+        rare ones.
+
+        A tie goes to GBK, which was tried first before this existed. A tie
+        is what a file with only a word or two of Chinese gives when every
+        pair is common in both (價錢 in Big5 is 基窥 in GBK); from a few
+        lines of text up one side wins.
         """
         big5 = gbk = 0
         i = 0
@@ -499,7 +512,7 @@ class Parser:
             elif 0xC7 <= lead <= 0xD7 and trail >= 0xA1:
                 gbk += 1
             i += 2
-        return "cp950" if big5 > gbk else "gb18030"
+        return "big5" if big5 > gbk else "gbk"
 
     @classmethod
     def _split_oversized_text(cls, text: str, max_chars: int) -> List[str]:
@@ -615,18 +628,23 @@ class Parser:
         Paragraphs are delimited by blank lines; in markdown, an ATX heading
         (`# ...`) becomes its own block carrying `text_level`, matching how
         MinerU marks headings in its content list. No block is longer than
-        `max_chars` (default `TEXT_BLOCK_MAX_CHARS`).
+        `max_chars` (default `TEXT_BLOCK_MAX_CHARS`): a heading line longer
+        than that is cut like any other text and marks no heading. A `#`
+        line inside a fenced code block is code, not a heading.
         """
         limit = max_chars or cls.TEXT_BLOCK_MAX_CHARS
         lines = text_content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
         blocks: List[Dict[str, Any]] = []
         paragraph: List[str] = []
+        fence: Optional[str] = None
 
         def flush() -> None:
             if paragraph:
                 for piece in cls._split_oversized_text("\n".join(paragraph), limit):
-                    blocks.append({"type": "text", "text": piece, "page_idx": 0})
+                    # A cut can leave a piece of nothing but spaces.
+                    if piece.strip():
+                        blocks.append({"type": "text", "text": piece, "page_idx": 0})
                 paragraph.clear()
 
         for line in lines:
@@ -635,8 +653,20 @@ class Parser:
                 flush()
                 continue
             if is_markdown:
+                marker = stripped[:3]
+                if (
+                    fence is None
+                    and marker in ("```", "~~~")
+                    and marker not in stripped[3:]
+                ):
+                    fence = marker
+                elif fence is not None:
+                    if stripped.startswith(fence):
+                        fence = None
+                    paragraph.append(line.rstrip())
+                    continue
                 heading = re.match(r"^(#{1,6})\s+(.+)$", stripped)
-                if heading:
+                if heading and len(heading.group(2).strip()) <= limit:
                     flush()
                     blocks.append(
                         {
@@ -1571,9 +1601,10 @@ class MineruParser(Parser):
         """
         Parse CSV as a Markdown table, read straight into content blocks.
 
-        A long table comes back as several blocks and each repeats the header
-        row. `lang` and extra arguments are accepted for signature
-        compatibility: nothing is rendered or recognised.
+        A long table comes back as several blocks; each repeats the header
+        row unless the header alone would fill half a block. `lang` and
+        extra arguments are accepted for signature compatibility: nothing is
+        rendered or recognised.
         """
         csv_path = Path(csv_path)
         if not csv_path.exists():
@@ -1604,9 +1635,8 @@ class MineruParser(Parser):
         self._write_markdown_output(
             json_path, self._fence_json(pretty), output_dir
         )
-        # The blocks carry the JSON itself: a code fence is markup for a
-        # reader of the markdown, and is_markdown=False keeps a line that
-        # starts with "#" from being read as a heading.
+        # The blocks carry the JSON itself; the code fence is markup for a
+        # reader of the markdown file.
         return self._text_to_content_blocks(pretty, is_markdown=False)
 
     @classmethod
@@ -1615,23 +1645,38 @@ class MineruParser(Parser):
         The CSV as one Markdown table; "" when it has no row.
 
         No title is added: the worker hands over a temporary file, so the
-        file's name says nothing about the document.
+        file's name says nothing about the document. A file the csv module
+        cannot read at all comes back as the text it is.
         """
         import csv as _csv
         import io
 
         raw = cls._read_text_with_fallback(csv_path)
-        try:
-            dialect = (
-                _csv.Sniffer().sniff(raw[:4096], delimiters=",;\t|")
-                if raw.strip()
-                else _csv.excel
-            )
-        except _csv.Error:
-            dialect = _csv.excel
+        if not raw.strip():
+            return ""
 
-        reader = _csv.reader(io.StringIO(raw), dialect)
-        rows = [row for row in reader if row]
+        # Only the separator is guessed. Quoting stays what Excel writes (a
+        # quote inside a cell is doubled): guessed from the first rows, it is
+        # wrong for a file whose first doubled quote comes later.
+        try:
+            delimiter = _csv.Sniffer().sniff(raw[:4096], delimiters=",;\t|").delimiter
+        except _csv.Error:
+            delimiter = ","
+
+        def read(**fmt: Any) -> List[List[str]]:
+            reader = _csv.reader(io.StringIO(raw), delimiter=delimiter, **fmt)
+            return [row for row in reader if row]
+
+        try:
+            rows = read()
+        except _csv.Error:
+            # A cell over the csv module's size limit, most often an unclosed
+            # quote that took in the rest of the file. With quotes read as
+            # ordinary characters every line is a row again.
+            try:
+                rows = read(quoting=_csv.QUOTE_NONE)
+            except _csv.Error:
+                return raw
         if not rows:
             return ""
 

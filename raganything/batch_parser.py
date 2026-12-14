@@ -102,12 +102,16 @@ class BatchParser:
 
     def get_supported_extensions(self) -> List[str]:
         """Get list of supported file extensions"""
-        return list(
+        extensions = (
             self.parser.OFFICE_FORMATS
             | self.parser.IMAGE_FORMATS
             | self.parser.TEXT_FORMATS
             | {".pdf"}
         )
+        # Only a parser that reads CSV and JSON lists them.
+        if hasattr(self.parser, "parse_csv_file"):
+            extensions |= self.parser.CSV_FORMATS | self.parser.JSON_FORMATS
+        return list(extensions)
 
     def filter_supported_files(
         self, file_paths: List[str], recursive: bool = True
