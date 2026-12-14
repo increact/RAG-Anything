@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import argparse
 import base64
+import re
 import subprocess
 import tempfile
 import logging
@@ -23,6 +24,7 @@ from typing import (
     Dict,
     List,
     Optional,
+    Set,
     Union,
     Tuple,
     Any,
@@ -54,6 +56,14 @@ class Parser:
     OFFICE_FORMATS = {".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx"}
     IMAGE_FORMATS = {".png", ".jpeg", ".jpg", ".bmp", ".tiff", ".tif", ".gif", ".webp"}
     TEXT_FORMATS = {".txt", ".md"}
+    CSV_FORMATS = {".csv"}
+    JSON_FORMATS = {".json"}
+
+    # Largest content block built straight from text, in characters. The
+    # consumer packs blocks into chunks but never splits one, so a block
+    # without this cap (a file with no blank line, a long table) would
+    # become one oversized chunk.
+    TEXT_BLOCK_MAX_CHARS = 1000
 
     # Class-level logger
     logger = logging.getLogger(__name__)
@@ -227,25 +237,7 @@ class Parser:
                 raise ValueError(f"Unsupported text format: {text_path.suffix}")
 
             # Read the text content
-            try:
-                with open(text_path, "r", encoding="utf-8") as f:
-                    text_content = f.read()
-            except UnicodeDecodeError:
-                # Try with different encodings
-                for encoding in ["gbk", "latin-1", "cp1252"]:
-                    try:
-                        with open(text_path, "r", encoding=encoding) as f:
-                            text_content = f.read()
-                        cls.logger.info(
-                            f"Successfully read file with {encoding} encoding"
-                        )
-                        break
-                    except UnicodeDecodeError:
-                        continue
-                else:
-                    raise RuntimeError(
-                        f"Could not decode text file {text_path.name} with any supported encoding"
-                    )
+            text_content = cls._read_text_with_fallback(text_path)
 
             # Prepare output directory
             if output_dir:
@@ -270,20 +262,23 @@ class Parser:
                 support_chinese = True
                 try:
                     if "WenQuanYi" not in pdfmetrics.getRegisteredFontNames():
-                        if not Path(
-                            "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc"
-                        ).exists():
+                        # Debian ships wqy-microhei under truetype/wqy/;
+                        # CentOS/RHEL layouts sometimes flatten it. Try both.
+                        wqy_candidates = [
+                            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+                            "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc",
+                        ]
+                        wqy_path = next(
+                            (p for p in wqy_candidates if Path(p).exists()), None
+                        )
+                        if wqy_path is None:
                             support_chinese = False
                             cls.logger.warning(
-                                "WenQuanYi font not found at /usr/share/fonts/wqy-microhei/wqy-microhei.ttc. Chinese characters may not render correctly."
+                                "WenQuanYi font not found in %s. Chinese characters may not render correctly.",
+                                wqy_candidates,
                             )
                         else:
-                            pdfmetrics.registerFont(
-                                TTFont(
-                                    "WenQuanYi",
-                                    "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc",
-                                )
-                            )
+                            pdfmetrics.registerFont(TTFont("WenQuanYi", wqy_path))
                 except Exception as e:
                     support_chinese = False
                     cls.logger.warning(
@@ -438,6 +433,359 @@ class Parser:
         except Exception as e:
             cls.logger.error(f"Error in convert_text_to_pdf: {str(e)}")
             raise
+
+    @classmethod
+    def _read_text_with_fallback(cls, text_path: Union[str, Path]) -> str:
+        """
+        Read a text file whose encoding is not known.
+
+        UTF-8 first (a BOM is dropped), then UTF-16 when a BOM says so, then
+        the two legacy Chinese encodings, then Latin-1, which accepts any
+        byte. Line endings come back as "\\n".
+        """
+        raw = Path(text_path).read_bytes()
+
+        def decoded() -> str:
+            if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+                try:
+                    return raw.decode("utf-16")
+                except UnicodeDecodeError:
+                    pass
+            try:
+                return raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                pass
+
+            # One reading per family. Big5 is tried as cp950 (what Windows
+            # writes) and then as Big5-HKSCS, which adds the Hong Kong
+            # characters (埗, 滙, 哋, 嘅) cp950 has no code for.
+            candidates: Dict[str, str] = {}
+            for family, encodings in (
+                ("gbk", ("gb18030",)),
+                ("big5", ("cp950", "big5hkscs")),
+            ):
+                for encoding in encodings:
+                    if encoding == "big5hkscs" and cls._has_hkscs_symbol_pair(raw):
+                        continue
+                    try:
+                        candidates[family] = raw.decode(encoding)
+                    except UnicodeDecodeError:
+                        continue
+                    break
+            if candidates:
+                family = next(iter(candidates))
+                if len(candidates) == 2:
+                    family = cls._guess_legacy_chinese_encoding(raw)
+                cls.logger.info(f"Successfully read file as {family}")
+                return candidates[family]
+
+            cls.logger.info("Successfully read file with latin-1 encoding")
+            return raw.decode("latin-1")
+
+        return decoded().replace("\r\n", "\n").replace("\r", "\n")
+
+    @staticmethod
+    def _has_hkscs_symbol_pair(raw: bytes) -> bool:
+        """
+        Whether a byte pair falls in 0xC6A1-0xC8FE.
+
+        cp950 has nothing there. Big5-HKSCS has kana, Cyrillic and symbols,
+        which Hong Kong text hardly uses, and GBK has everyday characters
+        (日, 人, 三). Bytes there say the file is GBK, so Big5-HKSCS is not
+        offered as a reading of it.
+        """
+        i = 0
+        while i < len(raw) - 1:
+            lead, trail = raw[i], raw[i + 1]
+            if lead < 0x81:
+                i += 1
+                continue
+            if trail >= 0xA1 and 0xC6 <= lead <= 0xC8:
+                return True
+            i += 2
+        return False
+
+    @staticmethod
+    def _guess_legacy_chinese_encoding(raw: bytes) -> str:
+        """
+        Tell Big5 from GBK when the bytes decode as both: "big5" or "gbk".
+
+        Most byte pairs are valid in both, so this counts the pairs that only
+        everyday text of one of them produces. Big5 puts its common
+        characters under lead bytes 0xA4-0xC6 and uses trail bytes below
+        0x7F; GB2312 never has a trail byte below 0xA1 and puts half of its
+        common characters under lead bytes 0xC7-0xD7, where Big5 has only
+        rare ones.
+
+        A tie goes to GBK, which was tried first before this existed. A tie
+        is what a file with only a word or two of Chinese gives when every
+        pair is common in both (價錢 in Big5 is 基窥 in GBK); from a few
+        lines of text up one side wins.
+        """
+        big5 = gbk = 0
+        i = 0
+        while i < len(raw) - 1:
+            lead, trail = raw[i], raw[i + 1]
+            if lead < 0x81:
+                i += 1
+                continue
+            if 0x40 <= trail <= 0x7E and 0xA1 <= lead <= 0xC6:
+                big5 += 1
+            elif 0xA4 <= lead <= 0xAF and trail >= 0xA1:
+                big5 += 1
+            elif 0xC7 <= lead <= 0xD7 and trail >= 0xA1:
+                gbk += 1
+            i += 2
+        return "big5" if big5 > gbk else "gbk"
+
+    @classmethod
+    def _split_oversized_text(cls, text: str, max_chars: int) -> List[str]:
+        """
+        Cut `text` into pieces of at most `max_chars`, losing nothing.
+
+        A markdown table is cut between rows and every piece repeats the
+        header, so each piece is still a table. Other text is cut at line
+        ends, a line that is itself too long at sentence ends, and a sentence
+        that is still too long wherever the limit falls.
+        """
+        if len(text) <= max_chars:
+            return [text]
+
+        lines = text.split("\n")
+        if cls._is_markdown_table(lines, max_chars):
+            header, rows = lines[:2], lines[2:]
+            header_len = len(header[0]) + len(header[1]) + 2
+            tables: List[List[str]] = []
+            current: List[str] = []
+            current_len = header_len
+            for row in rows:
+                if current and current_len + len(row) + 1 > max_chars:
+                    tables.append(current)
+                    current, current_len = [], header_len
+                current.append(row)
+                current_len += len(row) + 1
+            if current:
+                tables.append(current)
+
+            pieces: List[str] = []
+            for table_rows in tables:
+                piece = "\n".join(header + table_rows)
+                if len(piece) <= max_chars:
+                    pieces.append(piece)
+                else:
+                    # One row alone is over the limit: the size bound matters
+                    # more than this row's table shape.
+                    pieces.extend(cls._split_lines(piece.split("\n"), max_chars))
+            return pieces
+
+        return cls._split_lines(lines, max_chars)
+
+    @staticmethod
+    def _is_markdown_table(lines: List[str], max_chars: int) -> bool:
+        """
+        Whether `lines` are a table whose header is worth repeating.
+
+        A header that takes more than half a piece is not repeated: every
+        piece would carry it, and a wide header over many rows would
+        multiply the size of the text.
+        """
+        return (
+            len(lines) >= 3
+            and len(lines[0]) + len(lines[1]) + 2 <= max_chars // 2
+            and all(line.lstrip().startswith("|") for line in lines)
+            and re.fullmatch(r"\s*\|[\s:|-]*-[\s:|-]*", lines[1]) is not None
+        )
+
+    @classmethod
+    def _split_lines(cls, lines: List[str], max_chars: int) -> List[str]:
+        """Pack whole lines into pieces of at most `max_chars`."""
+        pieces: List[str] = []
+        current = ""
+        for line in lines:
+            for segment in cls._split_long_line(line, max_chars):
+                if not current:
+                    current = segment
+                elif len(current) + 1 + len(segment) > max_chars:
+                    pieces.append(current)
+                    current = segment
+                else:
+                    current = f"{current}\n{segment}"
+        if current:
+            pieces.append(current)
+        return pieces
+
+    @staticmethod
+    def _split_long_line(line: str, max_chars: int) -> List[str]:
+        """Cut one line at sentence ends; a longer sentence at the limit."""
+        if len(line) <= max_chars:
+            return [line]
+
+        segments: List[str] = []
+        current = ""
+        for sentence in re.split(r"(?<=[。！？!?；;])|(?<=\.)(?=\s)", line):
+            if not sentence:
+                continue
+            if len(current) + len(sentence) <= max_chars:
+                current += sentence
+                continue
+            if current:
+                segments.append(current)
+                current = ""
+            while len(sentence) > max_chars:
+                segments.append(sentence[:max_chars])
+                sentence = sentence[max_chars:]
+            current = sentence
+        if current:
+            segments.append(current)
+        return segments
+
+    @classmethod
+    def _text_to_content_blocks(
+        cls,
+        text_content: str,
+        is_markdown: bool,
+        max_chars: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Split raw text into MinerU-style content blocks.
+
+        Paragraphs are delimited by blank lines; in markdown, an ATX heading
+        (`# ...`) becomes its own block carrying `text_level`, matching how
+        MinerU marks headings in its content list. No block is longer than
+        `max_chars` (default `TEXT_BLOCK_MAX_CHARS`): a heading line longer
+        than that is cut like any other text and marks no heading. A `#`
+        line inside a fenced code block is code, not a heading.
+        """
+        limit = max_chars or cls.TEXT_BLOCK_MAX_CHARS
+        lines = text_content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        fenced = cls._fenced_code_lines(lines) if is_markdown else set()
+
+        blocks: List[Dict[str, Any]] = []
+        paragraph: List[str] = []
+
+        def flush() -> None:
+            if paragraph:
+                for piece in cls._split_oversized_text("\n".join(paragraph), limit):
+                    # A cut can leave a piece of nothing but spaces.
+                    if piece.strip():
+                        blocks.append({"type": "text", "text": piece, "page_idx": 0})
+                paragraph.clear()
+
+        for index, line in enumerate(lines):
+            stripped = line.strip()
+            if not stripped:
+                flush()
+                continue
+            if is_markdown and index not in fenced:
+                heading = re.match(r"^(#{1,6})\s+(.+)$", stripped)
+                if heading and len(heading.group(2).strip()) <= limit:
+                    flush()
+                    blocks.append(
+                        {
+                            "type": "text",
+                            "text": heading.group(2).strip(),
+                            "text_level": len(heading.group(1)),
+                            "page_idx": 0,
+                        }
+                    )
+                    continue
+            paragraph.append(line.rstrip())
+        flush()
+
+        return blocks
+
+    @staticmethod
+    def _fenced_code_lines(lines: List[str]) -> Set[int]:
+        """
+        Indexes of the lines inside fenced code blocks, fence lines included.
+
+        A fence that is never closed counts for nothing, so one stray ``` does
+        not hide every heading after it. A line that opens and closes on
+        itself (```code```) is inline code, not a fence.
+        """
+        inside: Set[int] = set()
+        fence: Optional[str] = None
+        opened_at = 0
+        for index, line in enumerate(lines):
+            stripped = line.strip()
+            if fence is None:
+                marker = stripped[:3]
+                if marker in ("```", "~~~") and marker not in stripped[3:]:
+                    fence, opened_at = marker, index
+            elif stripped.startswith(fence):
+                inside.update(range(opened_at, index + 1))
+                fence = None
+        return inside
+
+    def parse_text_direct(
+        self,
+        text_path: Union[str, Path],
+        output_dir: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Read a text file straight into content blocks.
+
+        The content is already text, so nothing is rendered or recognised:
+        a PDF render followed by OCR is slower and loses whatever does not
+        fit the page or the font.
+
+        Args:
+            text_path: The text file; `.md` is read as markdown (headings),
+                       anything else as plain text
+            output_dir: When given, the text is also written to
+                        `<output_dir>/<stem>.md`, where the worker looks for
+                        the markdown of a parsed document
+
+        Returns:
+            List[Dict[str, Any]]: List of content blocks
+        """
+        text_path = Path(text_path)
+        if not text_path.exists():
+            raise FileNotFoundError(f"Text file does not exist: {text_path}")
+
+        text_content = self._read_text_with_fallback(text_path)
+
+        if output_dir:
+            md_path = Path(output_dir) / f"{text_path.stem}.md"
+            if md_path.resolve() != text_path.resolve():
+                md_path.parent.mkdir(parents=True, exist_ok=True)
+                md_path.write_text(text_content, encoding="utf-8")
+
+        return self._text_to_content_blocks(
+            text_content, is_markdown=text_path.suffix.lower() == ".md"
+        )
+
+    def parse_text_file(
+        self,
+        text_path: Union[str, Path],
+        output_dir: Optional[str] = None,
+        lang: Optional[str] = None,
+        **kwargs,
+    ) -> List[Dict[str, Any]]:
+        """
+        Parse a plain text or markdown file directly into content blocks.
+
+        These files used to be rendered to PDF with ReportLab and read back
+        through the OCR pipeline, which lost whatever the PDF could not show:
+        every Chinese character without the right font, and anything wider
+        than the page.
+
+        Args:
+            text_path: Path to the text file (.txt, .md)
+            output_dir: Where the text is also written as `<stem>.md`
+            lang: Accepted for signature compatibility; no OCR is involved
+            **kwargs: Accepted for signature compatibility
+
+        Returns:
+            List[Dict[str, Any]]: List of content blocks
+        """
+        text_path = Path(text_path)
+        if not text_path.exists():
+            raise FileNotFoundError(f"Text file does not exist: {text_path}")
+        if text_path.suffix.lower() not in self.TEXT_FORMATS:
+            raise ValueError(f"Unsupported text format: {text_path.suffix}")
+
+        return self.parse_text_direct(text_path, output_dir)
 
     @classmethod
     def _process_inline_markdown(cls, text: str) -> str:
@@ -1278,39 +1626,186 @@ class MineruParser(Parser):
             self.logger.error(f"Error in parse_office_doc: {str(e)}")
             raise
 
-    def parse_text_file(
+    def parse_csv_file(
         self,
-        text_path: Union[str, Path],
+        csv_path: Union[str, Path],
         output_dir: Optional[str] = None,
         lang: Optional[str] = None,
         **kwargs,
     ) -> List[Dict[str, Any]]:
         """
-        Parse text file by first converting to PDF, then parsing with MinerU 2.0
+        Parse CSV as a Markdown table, read straight into content blocks.
 
-        Supported formats: .txt, .md
-
-        Args:
-            text_path: Path to the text file (.txt, .md)
-            output_dir: Output directory path
-            lang: Document language for OCR optimization
-            **kwargs: Additional parameters for mineru command
-
-        Returns:
-            List[Dict[str, Any]]: List of content blocks
+        A long table comes back as several blocks; each repeats the header
+        row unless the header alone would fill half a block. `lang` and
+        extra arguments are accepted for signature compatibility: nothing is
+        rendered or recognised.
         """
+        csv_path = Path(csv_path)
+        if not csv_path.exists():
+            raise FileNotFoundError(f"CSV file does not exist: {csv_path}")
+
+        md_content = self._csv_to_markdown(csv_path)
+        self._write_markdown_output(csv_path, md_content, output_dir)
+        return self._text_to_content_blocks(md_content, is_markdown=True)
+
+    def parse_json_file(
+        self,
+        json_path: Union[str, Path],
+        output_dir: Optional[str] = None,
+        lang: Optional[str] = None,
+        **kwargs,
+    ) -> List[Dict[str, Any]]:
+        """
+        Parse JSON as pretty-printed text, read straight into content blocks.
+
+        `lang` and extra arguments are accepted for signature compatibility:
+        nothing is rendered or recognised.
+        """
+        json_path = Path(json_path)
+        if not json_path.exists():
+            raise FileNotFoundError(f"JSON file does not exist: {json_path}")
+
+        pretty = self._json_to_pretty_text(json_path)
+        self._write_markdown_output(
+            json_path, self._fence_json(pretty), output_dir
+        )
+        # The blocks carry the JSON itself; the code fence is markup for a
+        # reader of the markdown file.
+        return self._text_to_content_blocks(pretty, is_markdown=False)
+
+    @classmethod
+    def _csv_to_markdown(cls, csv_path: Path) -> str:
+        """
+        The CSV as one Markdown table; "" when it has no row.
+
+        No title is added: the worker hands over a temporary file, so the
+        file's name says nothing about the document. A file the csv module
+        cannot read at all comes back as the text it is.
+        """
+        import csv as _csv
+        import io
+
+        raw = cls._read_text_with_fallback(csv_path)
+        if not raw.strip():
+            return ""
+
+        # The format is guessed from the first rows, except for one thing: a
+        # quote inside a cell is always read as Excel writes it, doubled.
+        # Guessed, that is wrong for a file whose first doubled quote comes
+        # after those rows.
         try:
-            # Convert text file to PDF using base class method
-            pdf_path = self.convert_text_to_pdf(text_path, output_dir)
+            dialect: Any = _csv.Sniffer().sniff(raw[:4096], delimiters=",;\t|")
+        except _csv.Error:
+            dialect = _csv.excel
 
-            # Parse the converted PDF
-            return self.parse_pdf(
-                pdf_path=pdf_path, output_dir=output_dir, lang=lang, **kwargs
+        def read(**fmt: Any) -> List[List[str]]:
+            reader = _csv.reader(
+                io.StringIO(raw), dialect, **{"doublequote": True, **fmt}
             )
+            # A row of nothing but blank cells says nothing.
+            return [row for row in reader if any(cell.strip() for cell in row)]
 
-        except Exception as e:
-            self.logger.error(f"Error in parse_text_file: {str(e)}")
-            raise
+        try:
+            rows = read()
+        except _csv.Error:
+            # A cell over the csv module's size limit, most often an unclosed
+            # quote that took in the rest of the file. With quotes read as
+            # ordinary characters every line is a row again.
+            try:
+                rows = read(quoting=_csv.QUOTE_NONE)
+            except _csv.Error:
+                return raw
+        if not rows:
+            return ""
+
+        def esc(cell: str) -> str:
+            return (cell or "").replace("|", "\\|").replace("\n", " ").strip()
+
+        def line(cells: List[str]) -> str:
+            return "| " + " | ".join(esc(c) for c in cells) + " |"
+
+        # The header is as wide as the widest row, so a row longer than the
+        # header keeps its extra cells under empty column names. Only the
+        # header is padded: padding every row to that width would let one
+        # wide row multiply the size of a file with many short ones.
+        width = max(len(row) for row in rows)
+        header = rows[0] + [""] * (width - len(rows[0]))
+
+        lines = [line(header), "| " + " | ".join(["---"] * width) + " |"]
+        lines += [line(row) for row in rows[1:]]
+        return "\n".join(lines) + "\n"
+
+    # Deepest nesting a JSON file is still indented at. Indentation costs
+    # two spaces per level on every line, so indenting a deeply nested file
+    # would multiply its size; beyond this it is written on one line.
+    JSON_PRETTY_MAX_DEPTH = 16
+
+    @staticmethod
+    def _json_depth(data: Any) -> int:
+        """Nesting depth of parsed JSON, without recursion."""
+        deepest = 0
+        stack = [(data, 1)]
+        while stack:
+            value, depth = stack.pop()
+            if isinstance(value, dict):
+                children = value.values()
+            elif isinstance(value, list):
+                children = value
+            else:
+                continue
+            deepest = max(deepest, depth)
+            stack.extend((child, depth + 1) for child in children)
+        return deepest
+
+    @classmethod
+    def _json_to_pretty_text(cls, json_path: Path) -> str:
+        import json as _json
+
+        raw = cls._read_text_with_fallback(json_path)
+        try:
+            data = _json.loads(raw)
+        except _json.JSONDecodeError as e:
+            raise ValueError(f"Invalid JSON in {json_path.name}: {e}") from e
+        except RecursionError as e:
+            raise ValueError(
+                f"Invalid JSON in {json_path.name}: nested too deeply"
+            ) from e
+        compact = _json.dumps(data, ensure_ascii=False)
+        if cls._json_depth(data) > cls.JSON_PRETTY_MAX_DEPTH:
+            return compact
+        pretty = _json.dumps(data, indent=2, ensure_ascii=False)
+        # Many small values under several levels are mostly indentation.
+        if len(pretty) > 4 * len(compact) + 1024:
+            return compact
+        return pretty
+
+    @staticmethod
+    def _fence_json(pretty: str) -> str:
+        return f"```json\n{pretty}\n```\n"
+
+    @classmethod
+    def _json_to_markdown(cls, json_path: Path) -> str:
+        """The JSON, pretty-printed inside a fenced code block."""
+        return cls._fence_json(cls._json_to_pretty_text(json_path))
+
+    @staticmethod
+    def _write_markdown_output(
+        source_path: Path,
+        content: str,
+        output_dir: Optional[str],
+    ) -> Optional[Path]:
+        """
+        Write `content` to `<output_dir>/<stem>.md`, where the worker reads
+        the markdown of a parsed document. Nothing is written without an
+        output directory.
+        """
+        if not output_dir:
+            return None
+        md_path = Path(output_dir) / f"{source_path.stem}.md"
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(content, encoding="utf-8")
+        return md_path
 
     def parse_document(
         self,
@@ -1354,6 +1849,10 @@ class MineruParser(Parser):
             return self.parse_office_doc(file_path, output_dir, lang, **kwargs)
         elif ext in self.TEXT_FORMATS:
             return self.parse_text_file(file_path, output_dir, lang, **kwargs)
+        elif ext in self.CSV_FORMATS:
+            return self.parse_csv_file(file_path, output_dir, lang, **kwargs)
+        elif ext in self.JSON_FORMATS:
+            return self.parse_json_file(file_path, output_dir, lang, **kwargs)
         else:
             # For unsupported file types, try as PDF
             self.logger.warning(

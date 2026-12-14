@@ -10,6 +10,12 @@ WORKDIR /app
 # LibreOffice for Office document support
 # Additional tools for document processing
 # curl: used by the healthcheck (smaller and timeout-safe vs python requests)
+# fonts-noto-cjk: LibreOffice lays out Chinese, Japanese and Korean text with
+#   it when it converts an Office file to PDF. With only Droid Sans Fallback
+#   (pulled in by other packages) lines of a .docx are dropped from the PDF.
+# fonts-wqy-microhei: the font ReportLab embeds when text is turned into a PDF
+#   (Parser.convert_text_to_pdf); without it every CJK character is a box. The
+#   worker reads .md/.txt/.csv/.json as text and no longer goes that way.
 RUN apt-get update && apt-get install -y \
     build-essential \
     libreoffice \
@@ -23,9 +29,12 @@ RUN apt-get update && apt-get install -y \
     tesseract-ocr-eng \
     fonts-liberation \
     fonts-dejavu \
+    fonts-noto-cjk \
+    fonts-wqy-microhei \
     libgl1 \
     libglib2.0-0 \
     curl \
+    && fc-cache -f \
     && rm -rf /var/lib/apt/lists/*
 
 # Create non-root user. The worker image bind-mounts host volumes

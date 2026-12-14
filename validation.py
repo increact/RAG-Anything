@@ -24,7 +24,7 @@ _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,128}$")
 ALLOWED_FILE_SUFFIXES = frozenset({
     ".pdf", ".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx",
     ".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", ".gif", ".webp",
-    ".txt", ".md", ".html", ".htm", ".csv", ".rtf", ".odt",
+    ".txt", ".md", ".html", ".htm", ".csv", ".json", ".rtf", ".odt",
 })
 
 
